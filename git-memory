@@ -1,0 +1,1035 @@
+#!/usr/bin/env python3
+"""
+git-memory — Universal project memory for AI agents.
+Indexes git history, extracts features/decisions, builds searchable knowledge graph.
+Zero external dependencies. Pure Python + SQLite.
+
+Usage:
+    git-memory init              Initialize memory for current git repo
+    git-memory sync [--force]    Import new commits, extract features, rebuild index
+    git-memory query <text>      Semantic search (BM25 + synonyms)
+    git-memory features          List extracted features
+    git-memory decisions         List recorded decisions
+    git-memory anti-patterns     List anti-patterns
+    git-memory files             List mapped source files
+    git-memory file-for <text>   Find files related to a topic
+    git-memory add-decision <t>  Record a manual decision
+    git-memory add-anti <text>   Record an anti-pattern
+    git-memory status            DB stats and health
+    git-memory projects          List registered projects
+
+DB stored at: <git-root>/.git-memory/memory.db
+"""
+
+import sys, os, re, json, math, sqlite3, argparse, subprocess
+from collections import Counter, defaultdict
+from datetime import datetime, timezone
+from difflib import SequenceMatcher
+from pathlib import Path
+
+__version__ = "1.0.0"
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Project Detection
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def find_git_root(start=None):
+    """Walk up from start dir to find .git root. Returns Path or None."""
+    d = Path(start or os.getcwd()).resolve()
+    while d != d.parent:
+        if (d / ".git").exists():
+            return d
+        d = d.parent
+    return None
+
+def get_db_path(git_root=None):
+    """Get the memory DB path for a project."""
+    root = git_root or find_git_root()
+    if not root:
+        return None
+    return Path(root) / ".git-memory" / "memory.db"
+
+def get_project_name(git_root):
+    """Derive project name from git remote or directory name."""
+    try:
+        r = subprocess.run(
+            ["git", "config", "--get", "remote.origin.url"],
+            capture_output=True, text=True, cwd=str(git_root)
+        )
+        if r.returncode == 0 and r.stdout.strip():
+            url = r.stdout.strip()
+            name = url.rstrip("/").split("/")[-1]
+            if name.endswith(".git"):
+                name = name[:-4]
+            return name
+    except Exception:
+        pass
+    return git_root.name
+
+def get_config(git_root):
+    """Load project-specific config from .git-memory/config.json."""
+    cfg_path = Path(git_root) / ".git-memory" / "config.json"
+    defaults = {
+        "extra_repos": [],           # Additional repos to index alongside this one
+        "file_extensions": [".py"],  # Which source files to map
+        "src_dirs": ["src", "lib", "app"],  # Where to look for source files
+        "synonyms": {},              # Additional concept synonyms
+    }
+    if cfg_path.exists():
+        try:
+            with open(cfg_path) as f:
+                user = json.load(f)
+            defaults.update(user)
+        except Exception:
+            pass
+    return defaults
+
+def get_db(db_path=None):
+    """Get SQLite connection."""
+    path = db_path or get_db_path()
+    if not path or not path.exists():
+        return None
+    conn = sqlite3.connect(str(path))
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Schema
+# ═══════════════════════════════════════════════════════════════════════════════
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS commits (
+    hash TEXT PRIMARY KEY,
+    short_hash TEXT NOT NULL,
+    message TEXT NOT NULL,
+    category TEXT DEFAULT 'other',
+    date TEXT NOT NULL,
+    author TEXT,
+    repo TEXT NOT NULL,
+    files_changed TEXT,
+    insertions INTEGER DEFAULT 0,
+    deletions INTEGER DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_commits_repo ON commits(repo);
+CREATE INDEX IF NOT EXISTS idx_commits_date ON commits(date);
+CREATE INDEX IF NOT EXISTS idx_commits_category ON commits(category);
+
+CREATE TABLE IF NOT EXISTS features (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE,
+    description TEXT,
+    commit_hash TEXT,
+    file_paths TEXT,
+    status TEXT DEFAULT 'active',
+    implemented_date TEXT,
+    notes TEXT
+);
+
+CREATE TABLE IF NOT EXISTS decisions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    date TEXT NOT NULL,
+    decision TEXT NOT NULL,
+    context TEXT,
+    category TEXT DEFAULT 'general',
+    importance TEXT DEFAULT 'normal',
+    source TEXT DEFAULT 'manual'
+);
+
+CREATE TABLE IF NOT EXISTS anti_patterns (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    description TEXT NOT NULL,
+    incident_date TEXT,
+    prevention_rule TEXT NOT NULL,
+    severity TEXT DEFAULT 'medium',
+    source TEXT DEFAULT 'manual'
+);
+
+CREATE TABLE IF NOT EXISTS files (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    path TEXT NOT NULL,
+    purpose TEXT DEFAULT 'unknown',
+    repo TEXT NOT NULL,
+    related_features TEXT,
+    last_modified TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_files_path ON files(path);
+
+CREATE TABLE IF NOT EXISTS file_features (
+    file_id INTEGER NOT NULL,
+    feature_id INTEGER NOT NULL,
+    confidence REAL DEFAULT 0.5,
+    PRIMARY KEY (file_id, feature_id)
+);
+
+CREATE TABLE IF NOT EXISTS file_anti_patterns (
+    file_id INTEGER NOT NULL,
+    anti_pattern_id INTEGER NOT NULL,
+    PRIMARY KEY (file_id, anti_pattern_id)
+);
+
+CREATE TABLE IF NOT EXISTS queries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    query_text TEXT NOT NULL,
+    result_count INTEGER DEFAULT 0,
+    timestamp TEXT DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS sync_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT
+);
+
+CREATE TABLE IF NOT EXISTS search_idf (
+    term TEXT PRIMARY KEY,
+    idf_score REAL NOT NULL,
+    doc_freq INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS search_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS project_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+"""
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Synonyms / Concept Map (generic base)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+BASE_CONCEPTS = {
+    # UI
+    "notification": ["alert", "notify", "popup", "toast", "push", "warning"],
+    "dashboard": ["ui", "frontend", "interface", "panel", "page", "view"],
+    "search": ["filter", "find", "query", "lookup"],
+    "theme": ["dark", "light", "color", "style", "css", "appearance"],
+    "chart": ["graph", "plot", "visualization"],
+    # Dev
+    "api": ["endpoint", "route", "server", "rest", "http"],
+    "database": ["db", "sqlite", "sql", "storage", "table"],
+    "parse": ["extract", "process", "transform", "convert"],
+    "watch": ["monitor", "observe", "track", "watcher", "listen"],
+    "config": ["settings", "configuration", "options", "setup"],
+    "deploy": ["release", "publish", "ship", "production"],
+    "test": ["verify", "check", "validate", "assert"],
+    "fix": ["bug", "repair", "patch", "resolve", "issue"],
+    "export": ["csv", "download", "save", "output"],
+    "keyboard": ["shortcut", "hotkey", "keybinding"],
+}
+
+def build_synonym_lookup(extra=None):
+    """Build reverse synonym map."""
+    concepts = dict(BASE_CONCEPTS)
+    if extra:
+        for k, v in extra.items():
+            concepts.setdefault(k, []).extend(v)
+    lookup = defaultdict(set)
+    for term, syns in concepts.items():
+        for s in syns:
+            lookup[term].add(s)
+            lookup[s].add(term)
+    return lookup
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Git Import
+# ═══════════════════════════════════════════════════════════════════════════════
+
+CATEGORY_MAP = {
+    'feat': 'feat', 'fix': 'fix', 'docs': 'docs', 'refactor': 'refactor',
+    'chore': 'chore', 'style': 'chore', 'test': 'chore', 'ci': 'chore', 'perf': 'feat',
+}
+
+def categorize_commit(msg):
+    m = re.match(r'^(\w+)[\(:]', msg)
+    if m:
+        return CATEGORY_MAP.get(m.group(1).lower(), 'other')
+    ml = msg.lower()
+    if any(w in ml for w in ['add', 'implement', 'new', 'feature']): return 'feat'
+    if any(w in ml for w in ['fix', 'bug', 'patch', 'resolve']): return 'fix'
+    if any(w in ml for w in ['doc', 'readme', 'comment']): return 'docs'
+    if any(w in ml for w in ['refactor', 'restructure', 'rename']): return 'refactor'
+    return 'other'
+
+def import_commits(db, repo_path, repo_name):
+    """Import new git commits. Returns (scanned, inserted)."""
+    fmt = '%H|%h|%s|%aI|%an'
+    r = subprocess.run(
+        ['git', 'log', '--all', f'--pretty=format:{fmt}', '--numstat'],
+        capture_output=True, text=True, cwd=str(repo_path)
+    )
+    if r.returncode != 0:
+        return 0, 0
+
+    commits, current, files, ins, dels = [], None, [], 0, 0
+
+    for line in r.stdout.split('\n'):
+        line = line.rstrip()
+        if '|' in line and len(line.split('|')) == 5:
+            if current:
+                current['files_changed'] = json.dumps(files)
+                current['insertions'] = ins
+                current['deletions'] = dels
+                commits.append(current)
+            parts = line.split('|', 4)
+            current = {
+                'hash': parts[0], 'short_hash': parts[1], 'message': parts[2],
+                'date': parts[3], 'author': parts[4], 'repo': repo_name,
+                'category': categorize_commit(parts[2]),
+            }
+            files, ins, dels = [], 0, 0
+        elif current and line.strip():
+            parts = line.split('\t')
+            if len(parts) == 3:
+                try:
+                    ins += int(parts[0]) if parts[0] != '-' else 0
+                    dels += int(parts[1]) if parts[1] != '-' else 0
+                except ValueError: pass
+                files.append(parts[2])
+
+    if current:
+        current['files_changed'] = json.dumps(files)
+        current['insertions'] = ins
+        current['deletions'] = dels
+        commits.append(current)
+
+    inserted = 0
+    for c in commits:
+        try:
+            db.execute(
+                "INSERT OR IGNORE INTO commits "
+                "(hash, short_hash, message, category, date, author, repo, files_changed, insertions, deletions) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (c['hash'], c['short_hash'], c['message'], c['category'],
+                 c['date'], c['author'], c['repo'], c['files_changed'],
+                 c['insertions'], c['deletions']))
+            if db.execute("SELECT changes()").fetchone()[0] > 0:
+                inserted += 1
+        except Exception: pass
+    db.commit()
+    return len(commits), inserted
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Feature Extraction
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def extract_feature_name(msg):
+    msg = re.sub(r'^feat(\([^)]*\))?:\s*', '', msg)
+    for sep in [' — ', ' - ', ' + ', ', ']:
+        if sep in msg:
+            msg = msg[:msg.index(sep)]
+            break
+    return msg.strip()
+
+def extract_features(db):
+    rows = db.execute(
+        "SELECT short_hash, message, date, files_changed, repo FROM commits "
+        "WHERE category='feat' ORDER BY date ASC"
+    ).fetchall()
+    existing = {r[0] for r in db.execute("SELECT name FROM features").fetchall()}
+    added = 0
+    for r in rows:
+        name = extract_feature_name(r["message"])
+        if not name or name in existing: continue
+        try:
+            db.execute(
+                "INSERT INTO features (name, description, commit_hash, file_paths, status, implemented_date) "
+                "VALUES (?, ?, ?, ?, 'active', ?)",
+                (name, r["message"], r["short_hash"], r["files_changed"], r["date"][:10]))
+            existing.add(name)
+            added += 1
+        except sqlite3.IntegrityError: pass
+    db.commit()
+    total = db.execute("SELECT count(*) FROM features").fetchone()[0]
+    return added, total
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# File Mapping
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def infer_purpose(filepath):
+    """Infer file purpose from docstrings."""
+    try:
+        with open(filepath, 'r', errors='replace') as f:
+            content = f.read(4096)  # First 4KB
+    except Exception:
+        return "unknown"
+
+    if filepath.endswith('__init__.py') and len(content.strip()) < 10:
+        return f"Package init for {Path(filepath).parent.name}"
+
+    # Module docstring (Python)
+    m = re.match(r'^(?:#.*\n)*\s*"""(.*?)"""', content, re.DOTALL)
+    if m:
+        for line in m.group(1).strip().split('\n'):
+            line = line.strip()
+            if line and len(line) > 5:
+                return line[:120]
+
+    # JS/TS docstring
+    m = re.match(r'^\s*/\*\*(.*?)\*/', content, re.DOTALL)
+    if m:
+        for line in m.group(1).strip().split('\n'):
+            line = re.sub(r'^\s*\*\s?', '', line).strip()
+            if line and len(line) > 5:
+                return line[:120]
+
+    # First comment block
+    lines = content.split('\n')[:10]
+    for line in lines:
+        m = re.match(r'^[#/]+\s*(.{10,})', line)
+        if m:
+            return m.group(1).strip()[:120]
+
+    return "unknown"
+
+def scan_source_files(git_root, config, db, repo_name):
+    """Scan source directories for files and infer purposes."""
+    extensions = set(config.get("file_extensions", [".py"]))
+    src_dirs = config.get("src_dirs", ["src", "lib", "app"])
+
+    # Also scan root for standalone scripts
+    scan_roots = [Path(git_root)]
+    for sd in src_dirs:
+        p = Path(git_root) / sd
+        if p.exists():
+            scan_roots.append(p)
+
+    inserted = 0
+    for scan_root in scan_roots:
+        for root, dirs, filenames in os.walk(str(scan_root)):
+            # Skip hidden dirs and common non-source dirs
+            dirs[:] = [d for d in dirs if not d.startswith('.') and d not in
+                       ('node_modules', '__pycache__', '.git', 'venv', 'env', 'dist', 'build')]
+            for fn in sorted(filenames):
+                if not any(fn.endswith(ext) for ext in extensions):
+                    continue
+                fullpath = os.path.join(root, fn)
+                purpose = infer_purpose(fullpath)
+                try:
+                    mtime = str(int(os.path.getmtime(fullpath)))
+                    db.execute(
+                        "INSERT OR REPLACE INTO files (path, purpose, repo, last_modified) VALUES (?, ?, ?, ?)",
+                        (fullpath, purpose, repo_name, mtime))
+                    inserted += 1
+                except Exception: pass
+    db.commit()
+    return inserted
+
+def link_features_to_files(db):
+    """Auto-link features to files via git commit file paths."""
+    db.execute("DELETE FROM file_features")
+
+    files_by_path = {}
+    for row in db.execute("SELECT id, path FROM files").fetchall():
+        files_by_path[row['path']] = row['id']
+        # Also index by relative path
+        for prefix in ['/src/', '/lib/', '/app/']:
+            if prefix in row['path']:
+                rel = row['path'].split(prefix)[-1]
+                files_by_path[rel] = row['id']
+
+    features = db.execute("SELECT id, file_paths, commit_hash FROM features").fetchall()
+    count = 0
+    for feat in features:
+        if not feat['file_paths']: continue
+        try:
+            changed = json.loads(feat['file_paths'].replace("'", '"'))
+            for cf in changed:
+                # Try full path, then relative
+                file_id = files_by_path.get(cf)
+                if not file_id:
+                    for prefix in ['src/', 'lib/', 'app/']:
+                        if cf.startswith(prefix):
+                            file_id = files_by_path.get(cf[len(prefix):])
+                            if file_id: break
+                if file_id:
+                    try:
+                        db.execute(
+                            "INSERT OR IGNORE INTO file_features (file_id, feature_id, confidence) VALUES (?, ?, 0.9)",
+                            (file_id, feat['id']))
+                        count += 1
+                    except Exception: pass
+        except (json.JSONDecodeError, ValueError): pass
+    db.commit()
+    return count
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# BM25 Search
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def tokenize(text):
+    return re.findall(r'[a-z0-9]+', text.lower())
+
+def expand_query(tokens, synonym_lookup):
+    weights = {}
+    for t in tokens:
+        weights[t] = 1.0
+        for syn in synonym_lookup.get(t, []):
+            if syn not in weights:
+                weights[syn] = 0.5
+    return weights
+
+class BM25:
+    def __init__(self, k1=1.5, b=0.75):
+        self.k1, self.b = k1, b
+        self.docs, self.idf, self.avgdl, self.N = [], {}, 0, 0
+
+    def build(self, db):
+        self.docs = []
+        for r in db.execute("SELECT short_hash, message, category, repo, date FROM commits").fetchall():
+            tokens = tokenize(r[1])
+            self.docs.append({"id": r[0], "type": "commit", "text": r[1],
+                "tokens": tokens, "tf": Counter(tokens),
+                "meta": {"hash": r[0], "date": (r[4] or "")[:10], "category": r[2], "repo": r[3]}})
+
+        for r in db.execute("SELECT name, description, commit_hash, status, implemented_date FROM features").fetchall():
+            text = f"{r[0]} {r[1] or ''}"
+            tokens = tokenize(text)
+            self.docs.append({"id": f"feat:{r[0]}", "type": "feature", "text": text,
+                "tokens": tokens, "tf": Counter(tokens),
+                "meta": {"name": r[0], "description": r[1], "commit": r[2], "status": r[3], "date": r[4]}})
+
+        for r in db.execute("SELECT id, date, decision, context, category, importance FROM decisions").fetchall():
+            text = f"{r[2]} {r[3] or ''}"
+            tokens = tokenize(text)
+            self.docs.append({"id": f"dec:{r[0]}", "type": "decision", "text": text,
+                "tokens": tokens, "tf": Counter(tokens),
+                "meta": {"decision": r[2], "date": r[1], "category": r[4], "importance": r[5]}})
+
+        for r in db.execute("SELECT id, description, incident_date, prevention_rule, severity FROM anti_patterns").fetchall():
+            text = f"{r[1]} {r[3]}"
+            tokens = tokenize(text)
+            self.docs.append({"id": f"ap:{r[0]}", "type": "anti_pattern", "text": text,
+                "tokens": tokens, "tf": Counter(tokens),
+                "meta": {"description": r[1], "prevention_rule": r[3], "date": r[2], "severity": r[4]}})
+
+        for r in db.execute("SELECT id, path, purpose FROM files").fetchall():
+            text = f"{Path(r[1]).name} {r[2] or ''}"
+            tokens = tokenize(text)
+            self.docs.append({"id": f"file:{r[0]}", "type": "file", "text": text,
+                "tokens": tokens, "tf": Counter(tokens),
+                "meta": {"path": r[1], "purpose": r[2]}})
+
+        self.N = len(self.docs)
+        self.avgdl = sum(len(d["tokens"]) for d in self.docs) / max(self.N, 1)
+        df = Counter()
+        for doc in self.docs:
+            for term in set(doc["tokens"]):
+                df[term] += 1
+        self.idf = {t: math.log((self.N - f + 0.5) / (f + 0.5) + 1) for t, f in df.items()}
+
+    def score(self, query_weights, doc):
+        tf, dl = doc["tf"], len(doc["tokens"])
+        s = 0.0
+        for term, weight in query_weights.items():
+            idf = self.idf.get(term, math.log((self.N + 0.5) / 0.5 + 1) * 0.1)
+            freq = tf.get(term, 0)
+            if freq == 0: continue
+            num = freq * (self.k1 + 1)
+            den = freq + self.k1 * (1 - self.b + self.b * dl / max(self.avgdl, 1))
+            s += idf * (num / den) * weight
+        return s
+
+    def search(self, query, synonym_lookup, top_k=15):
+        tokens = tokenize(query)
+        if not tokens: return []
+        weights = expand_query(tokens, synonym_lookup)
+        q_lower = query.lower()
+        results = []
+        for doc in self.docs:
+            score = self.score(weights, doc)
+            if q_lower in doc["text"].lower(): score += 5.0
+            hits = sum(1 for t in tokens if t in doc["tf"])
+            if hits == len(tokens) and len(tokens) > 1: score += 3.0
+            if score > 0.1:
+                results.append({"doc": doc, "score": score})
+        results.sort(key=lambda x: x["score"], reverse=True)
+        return results[:top_k]
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Commands
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def cmd_init(args):
+    """Initialize git-memory for the current project."""
+    git_root = find_git_root(getattr(args, 'path', None))
+    if not git_root:
+        print("❌ Not inside a git repository.")
+        return 1
+
+    mem_dir = git_root / ".git-memory"
+    mem_dir.mkdir(exist_ok=True)
+    db_path = mem_dir / "memory.db"
+
+    # Add to .gitignore if not already there
+    gi = git_root / ".gitignore"
+    gi_content = gi.read_text() if gi.exists() else ""
+    if ".git-memory/" not in gi_content:
+        with open(gi, 'a') as f:
+            f.write("\n# AI project memory\n.git-memory/\n")
+        print("  📝 Added .git-memory/ to .gitignore")
+
+    # Create DB
+    conn = sqlite3.connect(str(db_path))
+    conn.executescript(SCHEMA)
+
+    # Store project metadata
+    name = get_project_name(git_root)
+    conn.execute("INSERT OR REPLACE INTO project_meta (key, value) VALUES ('name', ?)", (name,))
+    conn.execute("INSERT OR REPLACE INTO project_meta (key, value) VALUES ('root', ?)", (str(git_root),))
+    conn.execute("INSERT OR REPLACE INTO project_meta (key, value) VALUES ('init_date', ?)",
+                 (datetime.now(timezone.utc).isoformat(),))
+    conn.commit()
+
+    # Write default config
+    cfg_path = mem_dir / "config.json"
+    if not cfg_path.exists():
+        # Auto-detect file extensions from repo
+        exts = set()
+        for root, dirs, files in os.walk(str(git_root)):
+            dirs[:] = [d for d in dirs if not d.startswith('.') and d not in
+                       ('node_modules', '__pycache__', 'venv', 'env', 'dist', 'build')]
+            for f in files[:50]:  # Sample first 50 files per dir
+                ext = os.path.splitext(f)[1]
+                if ext in ('.py', '.js', '.ts', '.jsx', '.tsx', '.rs', '.go', '.rb', '.java', '.kt', '.swift'):
+                    exts.add(ext)
+            if len(exts) >= 3: break  # Enough to determine
+        if not exts:
+            exts = {'.py'}
+
+        config = {
+            "file_extensions": sorted(exts),
+            "src_dirs": ["src", "lib", "app"],
+            "synonyms": {},
+            "extra_repos": [],
+        }
+        with open(cfg_path, 'w') as f:
+            json.dump(config, f, indent=2)
+        print(f"  ⚙️  Config written: {cfg_path}")
+
+    conn.close()
+    print(f"✅ git-memory initialized for '{name}'")
+    print(f"   DB: {db_path}")
+    print(f"   Run: git-memory sync")
+    return 0
+
+
+def cmd_sync(args):
+    """Full sync: import commits, extract features, map files, build index."""
+    git_root = find_git_root()
+    if not git_root:
+        print("❌ Not in a git repo. Run from project directory.")
+        return 1
+
+    db_path = get_db_path(git_root)
+    if not db_path or not db_path.exists():
+        print("❌ Not initialized. Run: git-memory init")
+        return 1
+
+    config = get_config(git_root)
+    force = getattr(args, 'force', False)
+    quiet = getattr(args, 'quiet', False)
+
+    # Check staleness
+    if getattr(args, 'if_stale', False):
+        try:
+            db = get_db(db_path)
+            row = db.execute("SELECT value FROM sync_meta WHERE key='last_sync'").fetchone()
+            if row:
+                age = datetime.now(timezone.utc).timestamp() - float(row[0])
+                if age < 3600:  # 1 hour
+                    if not quiet:
+                        print(f"✅ Fresh ({int(age/60)}m ago). Skipping.")
+                    db.close()
+                    return 0
+            db.close()
+        except Exception: pass
+
+    db = sqlite3.connect(str(db_path))
+    db.row_factory = sqlite3.Row
+
+    name = get_project_name(git_root)
+
+    # 1. Import commits from main repo
+    total_new = 0
+    scanned, inserted = import_commits(db, git_root, name)
+    total_new += inserted
+    if not quiet and inserted:
+        print(f"  📥 {name}: {inserted} new commits (of {scanned} scanned)")
+
+    # Import extra repos
+    for extra in config.get("extra_repos", []):
+        extra_path = Path(extra.get("path", "")).expanduser()
+        extra_name = extra.get("name", extra_path.name)
+        if extra_path.exists():
+            s, i = import_commits(db, extra_path, extra_name)
+            total_new += i
+            if not quiet and i:
+                print(f"  📥 {extra_name}: {i} new commits (of {s} scanned)")
+
+    # 2. Extract features
+    feat_new, feat_total = extract_features(db)
+
+    # 3. Map source files
+    if total_new > 0 or force:
+        n = scan_source_files(git_root, config, db, name)
+        links = link_features_to_files(db)
+        if not quiet:
+            print(f"  📂 {n} files mapped, {links} feature links")
+
+    # 4. Record sync time
+    db.execute("INSERT OR REPLACE INTO sync_meta (key, value) VALUES ('last_sync', ?)",
+               (str(datetime.now(timezone.utc).timestamp()),))
+    db.commit()
+
+    if quiet:
+        commits = db.execute("SELECT count(*) FROM commits").fetchone()[0]
+        print(f"  memory: {commits} commits, {feat_total} features (synced just now)")
+    else:
+        print(f"✅ Sync: {total_new} new commits, {feat_new} new features ({feat_total} total)")
+
+    db.close()
+    return 0
+
+
+def cmd_query(args):
+    """BM25 semantic search."""
+    db_path = get_db_path()
+    if not db_path or not db_path.exists():
+        print("❌ Not initialized. Run: git-memory init && git-memory sync")
+        return 1
+
+    q = args.query_text
+    config = get_config(find_git_root())
+    synonym_lookup = build_synonym_lookup(config.get("synonyms"))
+
+    db = sqlite3.connect(str(db_path))
+    db.row_factory = sqlite3.Row
+
+    idx = BM25()
+    idx.build(db)
+    results = idx.search(q, synonym_lookup, top_k=15)
+
+    if not results:
+        print(f"No results for: '{q}'")
+        db.close()
+        return 0
+
+    max_score = results[0]["score"]
+    print(f"🔍 Results for '{q}' ({len(results)} matches):\n")
+
+    for r in results:
+        doc, meta = r["doc"], r["doc"]["meta"]
+        pct = int(r["score"] / max_score * 100)
+
+        if doc["type"] == "commit":
+            print(f"  [{pct:>3}%] 📝 COMMIT {meta['hash']} ({meta['date']}, {meta['repo']})")
+            print(f"       {doc['text']}")
+        elif doc["type"] == "feature":
+            print(f"  [{pct:>3}%] ⭐ FEATURE: {meta['name']} [{meta['status']}]")
+            if meta.get("description"): print(f"       {meta['description']}")
+            if meta.get("commit"): print(f"       Commit: {meta['commit']} | Date: {meta['date']}")
+        elif doc["type"] == "decision":
+            print(f"  [{pct:>3}%] 🏛️  DECISION ({meta['date']}, {meta['importance']})")
+            print(f"       {meta['decision']}")
+        elif doc["type"] == "anti_pattern":
+            print(f"  [{pct:>3}%] 🚫 ANTI-PATTERN ({meta['date']}, {meta['severity']})")
+            print(f"       {meta['description']}")
+            print(f"       Rule: {meta['prevention_rule']}")
+        elif doc["type"] == "file":
+            print(f"  [{pct:>3}%] 📂 FILE: {Path(meta['path']).name}")
+            print(f"       {meta['purpose']}")
+        print()
+
+    # Log query
+    try:
+        db.execute("INSERT INTO queries (query_text, result_count) VALUES (?, ?)", (q, len(results)))
+        db.commit()
+    except: pass
+    db.close()
+    return 0
+
+
+def cmd_features(args):
+    db = get_db()
+    if not db: print("❌ Not initialized."); return 1
+    q = "SELECT name, status, commit_hash, implemented_date FROM features"
+    params = []
+    if hasattr(args, 'status') and args.status:
+        q += " WHERE status = ?"; params.append(args.status)
+    q += " ORDER BY implemented_date DESC"
+    rows = db.execute(q, params).fetchall()
+    if not rows: print("No features."); return 0
+    print(f"⭐ Features ({len(rows)}):\n")
+    for r in rows:
+        print(f"  [{r['status']:>10}] {r['name']}")
+        print(f"             commit: {r['commit_hash'] or '?'} | date: {r['implemented_date'] or '?'}")
+    db.close()
+    return 0
+
+
+def cmd_decisions(args):
+    db = get_db()
+    if not db: print("❌ Not initialized."); return 1
+    rows = db.execute("SELECT date, decision, category, importance FROM decisions ORDER BY date DESC").fetchall()
+    if not rows: print("No decisions."); return 0
+    print(f"🏛️  Decisions ({len(rows)}):\n")
+    for r in rows:
+        imp = f" ⚠️{r['importance']}" if r['importance'] in ('high', 'critical') else ""
+        print(f"  [{r['date']}] ({r['category']}{imp})")
+        print(f"    {r['decision']}\n")
+    db.close()
+    return 0
+
+
+def cmd_anti_patterns(args):
+    db = get_db()
+    if not db: print("❌ Not initialized."); return 1
+    rows = db.execute("SELECT description, incident_date, prevention_rule, severity FROM anti_patterns ORDER BY severity DESC").fetchall()
+    if not rows: print("No anti-patterns."); return 0
+    sev_icon = {"critical": "🔴", "high": "🟠", "medium": "🟡"}
+    print(f"🚫 Anti-Patterns ({len(rows)}):\n")
+    for r in rows:
+        print(f"  {sev_icon.get(r['severity'], '⚪')} [{r['severity'].upper()}] {r['description']}")
+        print(f"    Rule: {r['prevention_rule']}")
+        if r['incident_date']: print(f"    Incident: {r['incident_date']}")
+        print()
+    db.close()
+    return 0
+
+
+def cmd_files(args):
+    db = get_db()
+    if not db: print("❌ Not initialized."); return 1
+    git_root = str(find_git_root())
+    rows = db.execute("SELECT path, purpose FROM files ORDER BY path").fetchall()
+    if not rows: print("No files mapped. Run: git-memory sync --force"); return 0
+    print(f"📂 Files ({len(rows)}):\n")
+    for r in rows:
+        short = r['path'].replace(git_root + '/', '')
+        print(f"  {short:50s} → {r['purpose']}")
+    db.close()
+    return 0
+
+
+def cmd_file_for(args):
+    db = get_db()
+    if not db: print("❌ Not initialized."); return 1
+    q = args.search_text
+    config = get_config(find_git_root())
+    synonym_lookup = build_synonym_lookup(config.get("synonyms"))
+
+    idx = BM25()
+    idx.build(db)
+    # Filter to file results only
+    results = [r for r in idx.search(q, synonym_lookup, top_k=30) if r["doc"]["type"] == "file"][:10]
+
+    if not results: print(f"No files match '{q}'"); return 0
+    max_s = results[0]["score"]
+    print(f"📂 Files for '{q}':\n")
+    for r in results:
+        meta = r["doc"]["meta"]
+        pct = int(r["score"] / max_s * 100)
+        short = Path(meta['path']).name
+        print(f"  [{pct}%] {short}")
+        print(f"         {meta['purpose']}")
+
+        # Show linked features
+        file_id = r["doc"]["id"].replace("file:", "")
+        try:
+            feats = db.execute("""
+                SELECT ft.name FROM features ft
+                JOIN file_features ff ON ft.id = ff.feature_id
+                WHERE ff.file_id = ? LIMIT 5""", (file_id,)).fetchall()
+            if feats:
+                names = ', '.join(f['name'][:40] for f in feats)
+                print(f"         Features: {names}")
+        except: pass
+        print()
+    db.close()
+    return 0
+
+
+def cmd_add_decision(args):
+    db = get_db()
+    if not db: print("❌ Not initialized."); return 1
+    db.execute(
+        "INSERT INTO decisions (date, decision, category, importance, source) VALUES (?, ?, ?, ?, ?)",
+        (datetime.now(timezone.utc).strftime("%Y-%m-%d"), args.text,
+         getattr(args, 'category', 'general') or 'general',
+         getattr(args, 'importance', 'normal') or 'normal', "manual"))
+    db.commit()
+    print(f"✅ Decision recorded: {args.text}")
+    db.close()
+    return 0
+
+
+def cmd_add_anti(args):
+    db = get_db()
+    if not db: print("❌ Not initialized."); return 1
+    db.execute(
+        "INSERT INTO anti_patterns (description, incident_date, prevention_rule, severity, source) VALUES (?, ?, ?, ?, ?)",
+        (args.text, datetime.now(timezone.utc).strftime("%Y-%m-%d"),
+         getattr(args, 'rule', args.text) or args.text,
+         getattr(args, 'severity', 'medium') or 'medium', "manual"))
+    db.commit()
+    print(f"✅ Anti-pattern recorded.")
+    db.close()
+    return 0
+
+
+def cmd_status(args):
+    db = get_db()
+    if not db: print("❌ Not initialized."); return 1
+    git_root = find_git_root()
+    db_path = get_db_path(git_root)
+
+    stats = {}
+    for t in ["commits", "features", "decisions", "anti_patterns", "files", "queries"]:
+        try: stats[t] = db.execute(f"SELECT count(*) FROM {t}").fetchone()[0]
+        except: stats[t] = 0
+
+    latest = db.execute("SELECT date FROM commits ORDER BY date DESC LIMIT 1").fetchone()
+    try: name = db.execute("SELECT value FROM project_meta WHERE key='name'").fetchone()[0]
+    except: name = get_project_name(git_root)
+
+    sync_row = db.execute("SELECT value FROM sync_meta WHERE key='last_sync'").fetchone()
+    sync_age = "never"
+    if sync_row:
+        age_min = int((datetime.now(timezone.utc).timestamp() - float(sync_row[0])) / 60)
+        sync_age = f"{age_min}m ago"
+
+    db_size = os.path.getsize(str(db_path)) / 1024 if db_path.exists() else 0
+
+    print(f"📊 git-memory — {name}")
+    print(f"   Root: {git_root}")
+    print(f"   DB: {db_path} ({db_size:.0f} KB)")
+    print(f"   Last sync: {sync_age}")
+    print(f"   Latest commit: {latest['date'][:19] if latest else 'none'}")
+    print()
+    for t, c in stats.items():
+        print(f"   {t:>15}: {c}")
+    db.close()
+    return 0
+
+
+def cmd_projects(args):
+    """List all git-memory projects found on disk."""
+    home = Path.home()
+    found = []
+    # Scan common project locations
+    for search_dir in [home / "projects", home / "code", home / "dev", home / "repos", home / "src"]:
+        if not search_dir.exists(): continue
+        for d in search_dir.iterdir():
+            mem = d / ".git-memory" / "memory.db"
+            if mem.exists():
+                try:
+                    conn = sqlite3.connect(str(mem))
+                    conn.row_factory = sqlite3.Row
+                    name_row = conn.execute("SELECT value FROM project_meta WHERE key='name'").fetchone()
+                    commits = conn.execute("SELECT count(*) FROM commits").fetchone()[0]
+                    conn.close()
+                    found.append({"name": name_row[0] if name_row else d.name,
+                                  "path": str(d), "commits": commits, "db_size": mem.stat().st_size // 1024})
+                except: pass
+
+    # Also check cwd
+    cwd_root = find_git_root()
+    if cwd_root:
+        mem = cwd_root / ".git-memory" / "memory.db"
+        if mem.exists() and str(cwd_root) not in [f["path"] for f in found]:
+            try:
+                conn = sqlite3.connect(str(mem))
+                conn.row_factory = sqlite3.Row
+                name_row = conn.execute("SELECT value FROM project_meta WHERE key='name'").fetchone()
+                commits = conn.execute("SELECT count(*) FROM commits").fetchone()[0]
+                conn.close()
+                found.append({"name": name_row[0] if name_row else cwd_root.name,
+                              "path": str(cwd_root), "commits": commits, "db_size": mem.stat().st_size // 1024})
+            except: pass
+
+    if not found:
+        print("No git-memory projects found. Run: cd <project> && git-memory init")
+        return 0
+
+    print(f"📦 git-memory projects ({len(found)}):\n")
+    for p in found:
+        print(f"  {p['name']:30s} {p['commits']:>6} commits  {p['db_size']:>6} KB  {p['path']}")
+    return 0
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Main
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="git-memory — Universal project memory for AI agents",
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--version", action="version", version=f"git-memory {__version__}")
+    sub = parser.add_subparsers(dest="command")
+
+    sub.add_parser("init", help="Initialize memory for current git repo")
+
+    p = sub.add_parser("sync", help="Import commits, extract features, rebuild index")
+    p.add_argument("--force", action="store_true")
+    p.add_argument("--if-stale", action="store_true")
+    p.add_argument("--quiet", action="store_true")
+
+    p = sub.add_parser("query", help="Semantic search")
+    p.add_argument("query_text", nargs="+")
+
+    p = sub.add_parser("features", help="List features")
+    p.add_argument("--status", choices=["active", "deprecated", "planned"])
+
+    sub.add_parser("decisions", help="List decisions")
+    sub.add_parser("anti-patterns", help="List anti-patterns")
+    sub.add_parser("files", help="List mapped source files")
+
+    p = sub.add_parser("file-for", help="Find files related to a topic")
+    p.add_argument("search_text", nargs="+")
+
+    p = sub.add_parser("add-decision", help="Record a decision")
+    p.add_argument("text")
+    p.add_argument("--category", default="general")
+    p.add_argument("--importance", default="normal")
+
+    p = sub.add_parser("add-anti", help="Record an anti-pattern")
+    p.add_argument("text")
+    p.add_argument("--rule", help="Prevention rule")
+    p.add_argument("--severity", default="medium", choices=["low", "medium", "high", "critical"])
+
+    sub.add_parser("status", help="DB stats and health")
+    sub.add_parser("projects", help="List all git-memory projects")
+
+    args = parser.parse_args()
+    if not args.command:
+        parser.print_help()
+        return 0
+
+    if args.command == "query":
+        args.query_text = " ".join(args.query_text)
+    if args.command == "file-for":
+        args.search_text = " ".join(args.search_text)
+
+    cmds = {
+        "init": cmd_init, "sync": cmd_sync, "query": cmd_query,
+        "features": cmd_features, "decisions": cmd_decisions,
+        "anti-patterns": cmd_anti_patterns, "files": cmd_files,
+        "file-for": cmd_file_for, "add-decision": cmd_add_decision,
+        "add-anti": cmd_add_anti, "status": cmd_status, "projects": cmd_projects,
+    }
+    return cmds[args.command](args) or 0
+
+if __name__ == "__main__":
+    sys.exit(main())
